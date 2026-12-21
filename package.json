@@ -1,0 +1,36 @@
+{
+  "name": "devcraft-auth-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "dev": "tsx watch server.ts",
+    "start": "node dist/server.js",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "curator:token": "node --import tsx issue-curator-token.ts",
+    "test": "node --import tsx --test tests.mjs",
+    "pretest": "npm run build"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^17.0.0",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.0.0",
+    "jose": "^6.3.1",
+    "mongodb-connection-string-url": "^7.0.3",
+    "mongoose": "^9.13.4"
+  },
+  "devDependencies": {
+    "@types/cors": "^2",
+    "@types/express": "^5",
+    "@types/node": "^24",
+    "mongodb-memory-server-core": "^12.1.0",
+    "playwright-core": "^1.66.1",
+    "tsx": "^4",
+    "typescript": "~5.9.3"
+  }
+}
