@@ -10,6 +10,8 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import express from "express";
+import { Account, canLogin } from "./models.js";
+import { mentorRoutes } from "./mentor.js";
 import cors from "cors";
 import { rateLimit } from "express-rate-limit";
 import mongoose from "mongoose";
@@ -53,15 +55,6 @@ try {
 } catch {
   throw new Error("Cannot connect to the central authentication database.");
 }
-const Account = mongoose.model(
-  "Account",
-  new mongoose.Schema({
-    email: { type: String, required: true, unique: true },
-    fullName: { type: String, required: true },
-    contactNumber: { type: String, maxlength: 32 },
-    hash: { type: String, required: true },
-  }),
-);
 const Session = mongoose.model(
   "Session",
   new mongoose.Schema({
@@ -117,7 +110,7 @@ app.use(
     }
     next();
   },
-  express.json({ limit: "4kb" }),
+  (req, res, next) => req.path === "/mentor/apply" ? next() : express.json({ limit: "4kb" })(req, res, next),
 );
 function refreshCookie(req: express.Request) {
   return (
@@ -127,13 +120,13 @@ function refreshCookie(req: express.Request) {
       ?.slice(cookie.length + 1) ?? ""
   );
 }
-type User = { id: string; email: string; fullName: string };
+type User = { id: string; email: string; fullName: string; role?: string | null };
 function profile(user: User) {
   return {
     subject: user.id,
     email: user.email,
     fullName: user.fullName,
-    role: "student",
+    role: user.role ?? "student",
   };
 }
 async function respond(
@@ -143,8 +136,8 @@ async function respond(
   expires: Date,
 ) {
   const accessToken = await new SignJWT({
-    roles: ["student"],
-    scope: "arena:play",
+    roles: [user.role ?? "student"],
+    scope: (user.role ?? "student") === "student" ? "arena:play" : "",
   })
     .setProtectedHeader({ alg: "RS256", kid })
     .setSubject(user.id)
@@ -202,8 +195,8 @@ for (const action of ["register", "login"]) {
         hash: salt + ":" + key.toString("hex"),
       });
     } else {
-      user = await Account.findOne({ email });
-      const [salt, hex] = user?.hash.split(":") ?? [
+      user = await Account.findOne({ email }).select("+hash");
+      const [salt, hex] = user?.hash?.split(":") ?? [
         "missing-account",
         "00".repeat(64),
       ];
@@ -212,6 +205,11 @@ for (const action of ["register", "login"]) {
         res.sendStatus(401);
         return;
       }
+    }
+    if (!canLogin(user)) {
+      res.status(403).json({ error: "Mentor application is " + user.application?.status + ".",
+        status: user.application?.status, reason: user.application?.rejectionReason });
+      return;
     }
     const token = randomBytes(32).toString("hex");
     const expires = new Date(Date.now() + 7 * 86400000);
@@ -226,7 +224,7 @@ app.post("/api/auth/refresh", async (req, res) => {
     { $set: { digest: digest(token) } },
   );
   const user = session && (await Account.findById(session.account));
-  if (!user || !session) {
+  if (!user || !session || !canLogin(user)) {
     res.sendStatus(401);
     return;
   }
@@ -254,12 +252,24 @@ app.get("/api/auth/me", async (req, res) => {
     return;
   }
   const user = await Account.findById(sub);
-  if (!user) {
+  if (!user || !canLogin(user)) {
     res.sendStatus(401);
     return;
   }
   res.json({ user: profile(user) });
 });
+mentorRoutes(app, { origin, derive, admin: async (req, res, next) => {
+  try {
+    const token = /^Bearer (\S+)$/.exec(req.get("Authorization") ?? "")?.[1] ?? "";
+    const { payload } = await jwtVerify(token, publicKey, { issuer, audience,
+      algorithms: ["RS256"], requiredClaims: ["sub", "exp", "iat"] });
+    if (!mongoose.isValidObjectId(payload.sub)) { res.sendStatus(401); return; }
+    const user = await Account.findById(payload.sub);
+    if (!user || user.role !== "admin") { res.sendStatus(403); return; }
+    res.locals.adminId = user._id;
+    next();
+  } catch { res.sendStatus(401); }
+} });
 app.use(
   (
     err: { code?: number; status?: number },
