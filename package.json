@@ -13,7 +13,9 @@
     "typecheck": "tsc --noEmit",
     "curator:token": "node --import tsx issue-curator-token.ts",
     "test": "node --import tsx --test tests.mjs",
-    "pretest": "npm run build"
+    "test:ci": "node --test --test-name-pattern=\"^(MongoDB validation accepts replica-set seed lists and SRV URIs|malformed credential-bearing MongoDB URIs produce a sanitized error|production rejects the file-based mail transport)$\" tests.mjs",
+    "pretest": "npm run build",
+    "admin:create": "node --import tsx provision-admin.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
@@ -22,12 +24,15 @@
     "express-rate-limit": "^8.0.0",
     "jose": "^6.3.1",
     "mongodb-connection-string-url": "^7.0.3",
-    "mongoose": "^9.13.4"
+    "mongoose": "^9.13.4",
+    "nodemailer": "^11.1.0",
+    "pdf-lib": "^1.17.1"
   },
   "devDependencies": {
     "@types/cors": "^2",
     "@types/express": "^5",
     "@types/node": "^24",
+    "@types/nodemailer": "^8.0.2",
     "mongodb-memory-server-core": "^12.1.0",
     "playwright-core": "^1.66.1",
     "tsx": "^4",

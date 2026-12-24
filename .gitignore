@@ -5,3 +5,6 @@ dist/
 keys/
 *.pem
 *.key
+
+.dev-mail/
+test-artifacts/

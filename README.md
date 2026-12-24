@@ -60,7 +60,7 @@ Send JSON to POST routes with the exact configured Origin and X-DevCraft-Request
 | POST | /api/auth/logout | Empty JSON object and refresh cookie. Revokes this refresh session and expires the cookie. Issued access tokens expire within five minutes. |
 | GET | /.well-known/jwks.json | Public RSA verification key and kid. |
 
-Errors include 400 for invalid input, 401 for failed authentication, 403 for origin or CSRF checks, 409 for an existing normalized email, and 429 for the per-IP rate limit. Only the student role with arena:play maps to Arena learner. Curator, admin, mentor and service privileges have no public issuance path. Mentor enrollment requires verified approval by the responsible team. OAuth and password recovery are disabled.
+Errors include 400 for invalid input, 401 for failed authentication, 403 for origin or CSRF checks, 409 for an existing normalized email, and 429 for the per-IP rate limit. Only the student role with arena:play maps to Arena learner. Curator, admin, mentor and service privileges have no public issuance path. Mentor enrollment uses the approval and email verification lifecycle described in [Phase 1 onboarding](MENTOR_AUTH_PHASE1.md). OAuth and password recovery are disabled.
 
 ## Deployment configuration
 
@@ -71,3 +71,7 @@ Create a new Atlas database user with readWrite on devcraft_auth only, restrict 
 ## Verification
 
 With all dependencies installed and Edge, Git OpenSSL and a MongoDB binary available, build both backends and run npm test in this repository. Override OPENSSL, MONGOMS_SYSTEM_BINARY or TEST_BROWSER_CHANNEL as needed. The suite starts all three services on disposable ports, uses a temporary TLS trust anchor, and closes the browser and replica set on completion. Run npm test, npm run typecheck and npm run build in Arena. Run npm test, npm run lint, npx tsc --noEmit and npm run build in the frontend.
+
+## Mentor onboarding
+
+See [MENTOR_AUTH_PHASE1.md](MENTOR_AUTH_PHASE1.md) for the application/review API, private CV storage, email transport configuration, operator-only admin provisioning, verification evidence and outstanding deployment review items.
