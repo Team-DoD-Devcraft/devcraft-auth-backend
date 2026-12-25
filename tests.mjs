@@ -16,6 +16,10 @@ import { createServer } from "node:net";
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import express from "express";
+import nodemailer from "nodemailer";
+import { Account } from "./dist/models.js";
+import { mentorRoutes } from "./dist/mentor.js";
 
 test("local auth and Arena templates agree on the central issuer and JWKS endpoint", () => {
   const auth = parseEnv(readFileSync(new URL("./.env.example", import.meta.url), "utf8"));
@@ -62,6 +66,130 @@ test("production rejects the file-based mail transport", (t) => {
     stdio: "pipe",
   });
   assert.deepEqual(readdirSync(directory), []);
+});
+
+test("automatic approval sends verification emails to multiple registered recipients without per-recipient config", async (t) => {
+  const prevEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    MAIL_TRANSPORT: process.env.MAIL_TRANSPORT,
+    MAIL_FROM_EMAIL: process.env.MAIL_FROM_EMAIL,
+    MAIL_FROM_NAME: process.env.MAIL_FROM_NAME,
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASSWORD: process.env.SMTP_PASSWORD,
+    SMTP_TEST_RECIPIENT: process.env.SMTP_TEST_RECIPIENT,
+    OTP_SECRET: process.env.OTP_SECRET,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  process.env.NODE_ENV = "development";
+  process.env.MAIL_TRANSPORT = "smtp";
+  process.env.MAIL_FROM_NAME = "DevCraft";
+  process.env.MAIL_FROM_EMAIL = "noreply@example.test";
+  process.env.SMTP_HOST = "smtp.example.test";
+  process.env.SMTP_PORT = "465";
+  process.env.SMTP_USER = "smtp-user@example.test";
+  process.env.SMTP_PASSWORD = "mock-smtp-password";
+  delete process.env.SMTP_TEST_RECIPIENT;
+  process.env.OTP_SECRET = "0123456789abcdef0123456789abcdef";
+
+  const sentMessages = [];
+  let failNextSend = false;
+  t.mock.method(nodemailer, "createTransport", () => ({
+    sendMail: async (msg) => {
+      if (failNextSend) throw new Error("Simulated SMTP failure");
+      sentMessages.push(msg);
+      return { messageId: "mock-id" };
+    },
+  }));
+
+  const storedAccounts = new Map([
+    ["507f1f77bcf86cd799439011", { id: "507f1f77bcf86cd799439011", _id: "507f1f77bcf86cd799439011", email: "alice@example.test", application: { status: "pending" } }],
+    ["507f1f77bcf86cd799439012", { id: "507f1f77bcf86cd799439012", _id: "507f1f77bcf86cd799439012", email: "bob@example.test", application: { status: "pending" } }],
+    ["507f1f77bcf86cd799439013", { id: "507f1f77bcf86cd799439013", _id: "507f1f77bcf86cd799439013", email: "carol@example.test", application: { status: "pending" } }],
+  ]);
+
+  t.mock.method(Account, "findOneAndUpdate", async (filter) => {
+    const acc = storedAccounts.get(String(filter._id));
+    if (!acc) return null;
+    if (filter["application.status"] && acc.application.status !== filter["application.status"]) return null;
+    if (filter["application.status"] === "pending") acc.application.status = "approved";
+    return acc;
+  });
+  const updateCalls = [];
+  t.mock.method(Account, "updateOne", async (filter, update) => {
+    updateCalls.push({ filter, update });
+    return { modifiedCount: 1 };
+  });
+
+  const app = express();
+  app.use(express.json());
+  mentorRoutes(app, {
+    origin: "http://localhost:5173",
+    derive: async () => Buffer.alloc(64),
+    admin: (req, res, next) => {
+      if (req.headers.authorization !== "Bearer admin-token") {
+        res.sendStatus(403);
+        return;
+      }
+      res.locals.adminId = "admin-1";
+      next();
+    },
+  });
+
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // 1. Unauthorized caller cannot trigger approval emails
+  const unauthRes = await fetch(`${baseUrl}/api/auth/admin/mentors/507f1f77bcf86cd799439011/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ decision: "approved" }),
+  });
+  assert.equal(unauthRes.status, 403);
+  assert.equal(sentMessages.length, 0);
+
+  // 2. Approving Alice and Bob sends emails to their stored addresses (ignoring any spoofed body email) without changing SMTP config
+  for (const [id, expectedEmail] of [
+    ["507f1f77bcf86cd799439011", "alice@example.test"],
+    ["507f1f77bcf86cd799439012", "bob@example.test"],
+  ]) {
+    const res = await fetch(`${baseUrl}/api/auth/admin/mentors/${id}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer admin-token" },
+      body: JSON.stringify({ decision: "approved", email: "attacker@example.test" }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: "approved", delivery: "sent" });
+  }
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[0].to.address, "alice@example.test");
+  assert.equal(sentMessages[1].to.address, "bob@example.test");
+  for (const msg of sentMessages) {
+    assert.match(msg.text, /http:\/\/localhost:5173\/mentor\/verify/);
+    assert.match(msg.text, /Verification code: \d{6}/);
+  }
+
+  // 3. Delivery failure preserves approval status, unsets otpDigest, and reports delivery: "failed"
+  failNextSend = true;
+  const failRes = await fetch(`${baseUrl}/api/auth/admin/mentors/507f1f77bcf86cd799439013/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer admin-token" },
+    body: JSON.stringify({ decision: "approved" }),
+  });
+  assert.equal(failRes.status, 200);
+  assert.deepEqual(await failRes.json(), { status: "approved", delivery: "failed" });
+  const lastUpdate = updateCalls.at(-1);
+  assert.equal(lastUpdate.update.$set["application.delivery"], "failed");
+  assert.equal(lastUpdate.update.$unset["application.otpDigest"], 1);
 });
 
 async function port() {

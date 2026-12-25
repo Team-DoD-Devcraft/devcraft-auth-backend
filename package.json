@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit",
     "curator:token": "node --import tsx issue-curator-token.ts",
     "test": "node --import tsx --test tests.mjs",
-    "test:ci": "node --test --test-name-pattern=\"^(MongoDB validation accepts replica-set seed lists and SRV URIs|malformed credential-bearing MongoDB URIs produce a sanitized error|production rejects the file-based mail transport)$\" tests.mjs",
+    "test:ci": "node --test --test-name-pattern=\"^(MongoDB validation accepts replica-set seed lists and SRV URIs|malformed credential-bearing MongoDB URIs produce a sanitized error|production rejects the file-based mail transport|automatic approval sends verification emails to multiple registered recipients without per-recipient config)$\" tests.mjs",
     "pretest": "npm run build",
     "admin:create": "node --import tsx provision-admin.ts"
   },
