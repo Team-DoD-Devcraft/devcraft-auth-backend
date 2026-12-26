@@ -38,6 +38,7 @@ export const Account = mongoose.model("Account", new mongoose.Schema({
   hash: { type: String, required: true, select: false },
   role: { type: String, enum: [...SUPPORTED_ROLES] },
   roles: { type: [{ type: String, enum: [...SUPPORTED_ROLES] }], default: undefined },
+  roleVersion: { type: Number, default: 0 },
   tokenEpoch: { type: Number, default: 0 },
   emailVerified: { type: Boolean },
   termsAcceptedAt: Date,

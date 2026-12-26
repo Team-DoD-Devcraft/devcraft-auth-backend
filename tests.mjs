@@ -197,7 +197,7 @@ test("automatic approval sends verification emails to multiple registered recipi
   assert.equal(sentMessages[0].to.address, "alice@example.test");
   assert.equal(sentMessages[1].to.address, "bob@example.test");
   for (const msg of sentMessages) {
-    assert.match(msg.text, /http:\/\/localhost:5173\/mentor\/register\?token=/);
+    assert.match(msg.text, /http:\/\/localhost:5173\/mentor\/register#token=/);
   }
 
   // 3. Delivery failure preserves approval status and marks invitation delivery_failed
@@ -297,13 +297,13 @@ test("purpose-separated student verification and password reset lifecycles with 
 
   // 2. Student verification code issuance, cooldown, and delivery failure cleanup
   let resendBlocked = false;
-  t.mock.method(Account, "updateOne", async (_filter, update) => {
+  const updateOneMock0 = t.mock.method(Account, "updateOne", async (_filter, update) => {
     if (update?.$set?.["studentVerification.delivery"] === "failed") {
       assert.equal(update.$unset["studentVerification.otpDigest"], 1);
     }
     return { modifiedCount: 1 };
   });
-  t.mock.method(Account, "findOneAndUpdate", async (filter) => {
+  const findOneAndUpdateMock0 = t.mock.method(Account, "findOneAndUpdate", async (filter) => {
     if (filter?.suspended?.$ne === true && resendBlocked) return null;
     return { _id: id, id, email: "student@example.test" };
   });
@@ -355,8 +355,8 @@ test("purpose-separated student verification and password reset lifecycles with 
       return { role: this.role, roles: this.roles, suspended: this.suspended };
     },
   };
-  t.mock.method(Account, "findById", async () => targetDoc);
-  t.mock.method(Account, "countDocuments", async () => 1);
+  const findByIdMock1 = t.mock.method(Account, "findById", async () => targetDoc);
+  const countDocsMock1 = t.mock.method(Account, "countDocuments", async () => 1);
   const audits = [];
   t.mock.method(AuthAuditLog, "create", async (entry) => {
     audits.push(entry);
@@ -373,7 +373,7 @@ test("purpose-separated student verification and password reset lifecycles with 
   assert.equal(lastAdminSuspend.status, 409);
 
   // When 2 admins exist, suspension revokes sessions and writes audit log
-  t.mock.method(Account, "countDocuments", async () => 2);
+  const countDocsMock1b = t.mock.method(Account, "countDocuments", async () => 2);
   let revokedCount = 0;
   const suspendOk = await setAccountSuspensionInternal(actorId, targetDoc.id, true, "Policy violation", async () => {
     revokedCount += 1;
@@ -404,11 +404,16 @@ test("purpose-separated student verification and password reset lifecycles with 
     suspended: false,
     toObject() { return { role: this.role, roles: this.roles, suspended: this.suspended }; },
   };
-  t.mock.method(Account, "findById", async (lookupId) =>
+  findByIdMock1.mock.restore();
+  countDocsMock1.mock.restore();
+  countDocsMock1b.mock.restore();
+  updateOneMock0.mock.restore();
+  findOneAndUpdateMock0.mock.restore();
+  const findByIdMock2 = t.mock.method(Account, "findById", async (lookupId) =>
     String(lookupId) === adminA.id ? adminA : adminB,
   );
-  t.mock.method(Account, "countDocuments", async () => activeAdminsCount);
-  t.mock.method(Account, "findOneAndUpdate", async (filter, update) => {
+  const countDocsMock2 = t.mock.method(Account, "countDocuments", async () => activeAdminsCount);
+  const findOneAndUpdateMock2 = t.mock.method(Account, "findOneAndUpdate", async (filter, update) => {
     if (update?.$set?.roles && !update.$set.roles.includes("admin")) {
       activeAdminsCount -= 1;
     }
@@ -421,6 +426,10 @@ test("purpose-separated student verification and password reset lifecycles with 
   ]);
   assert.deepEqual([demoteA.status, demoteB.status].sort(), [200, 409]);
   assert.equal(activeAdminsCount, 1);
+  findByIdMock2.mock.restore();
+  countDocsMock2.mock.restore();
+  findOneAndUpdateMock2.mock.restore();
+  t.mock.reset();
 });
 
 test("mentor application enforces required fields while accepting omitted or empty optional fields", async (t) => {
@@ -1209,7 +1218,11 @@ test('invitation-based mentor onboarding, private CV storage, existing student l
       { $set: { tokenHash: linkHash } },
     );
 
-    const valRes = await fetch(`${baseUrl}/api/auth/mentor/invitations/validate?token=${linkToken}`);
+    const valRes = await fetch(`${baseUrl}/api/auth/mentor/invitations/validate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: linkToken }),
+    });
     assert.equal(valRes.status, 200);
     const valBody = await valRes.json();
     assert.equal(valBody.valid, true);
@@ -1225,6 +1238,42 @@ test('invitation-based mentor onboarding, private CV storage, existing student l
     assert.equal(String(linkedAcc._id), String(existingStudent._id));
     assert.equal(linkedAcc.username, 'student-link-user');
     assert.deepEqual(linkedAcc.roles, ['student', 'mentor']);
+    assert.equal(linkedAcc.roleVersion, 1);
+
+    // Atomic single-role mutation & stale roleVersion conflict protection
+    const { mutateAccountRoleInternal } = await import('./dist/auth-lifecycle.js');
+    const staleAttempt = await mutateAccountRoleInternal(
+      adminAcc._id,
+      String(existingStudent._id),
+      'admin',
+      'grant',
+      async () => {},
+      0, // stale version before link incremented roleVersion to 1
+    );
+    assert.equal(staleAttempt.status, 409);
+
+    const grantAdmin = await mutateAccountRoleInternal(
+      adminAcc._id,
+      String(existingStudent._id),
+      'admin',
+      'grant',
+      async () => {},
+      1,
+    );
+    assert.equal(grantAdmin.status, 200);
+    assert.deepEqual(grantAdmin.roles, ['student', 'mentor', 'admin']);
+    assert.equal(grantAdmin.roleVersion, 2);
+
+    const revokeStudent = await mutateAccountRoleInternal(
+      adminAcc._id,
+      String(existingStudent._id),
+      'student',
+      'revoke',
+      async () => {},
+      2,
+    );
+    assert.equal(revokeStudent.status, 200);
+    assert.deepEqual(revokeStudent.roles, ['mentor', 'admin']);
 
     // Reusing consumed invitation fails
     const reuseRes = await fetch(`${baseUrl}/api/auth/mentor/invitations/complete`, {
@@ -1234,7 +1283,35 @@ test('invitation-based mentor onboarding, private CV storage, existing student l
     });
     assert.equal(reuseRes.status, 400);
 
-    // 5. Legacy migration dry-run & idempotent apply
+    // 5. Fragment-based email links (no ?token= query parameter)
+    const { mkdtemp, readdir, readFile, rm } = await import('node:fs/promises');
+    const mailDir = await mkdtemp(join(tmpdir(), 'devcraft-fragment-mail-'));
+    const prevMailTransport = process.env.MAIL_TRANSPORT;
+    const prevDevMailDir = process.env.DEV_MAIL_DIR;
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'development';
+    process.env.MAIL_TRANSPORT = 'file';
+    process.env.DEV_MAIL_DIR = mailDir;
+    try {
+      const { sendMentorInvitation, sendPasswordReset } = await import('./dist/mail.js');
+      await sendMentorInvitation('frag.mentor@example.test', linkToken, 'http://localhost:5173', 72);
+      await sendPasswordReset('frag.reset@example.test', linkToken, 'http://localhost:5173');
+      const files = await readdir(mailDir);
+      assert.equal(files.length, 2);
+      const bodies = await Promise.all(files.map((f) => readFile(join(mailDir, f), 'utf8')));
+      for (const rawBody of bodies) {
+        const body = rawBody.replace(/=\r?\n/g, '').replace(/=3D/g, '=');
+        assert.ok(body.includes(`#token=${linkToken}`), 'Email link must use URL fragment #token=');
+        assert.ok(!body.includes(`?token=${linkToken}`), 'Email link must not expose ?token= query parameter');
+      }
+    } finally {
+      process.env.MAIL_TRANSPORT = prevMailTransport;
+      process.env.DEV_MAIL_DIR = prevDevMailDir;
+      process.env.NODE_ENV = prevNodeEnv;
+      await rm(mailDir, { recursive: true, force: true });
+    }
+
+    // 6. Legacy migration dry-run & idempotent apply
     const migDry = await migrateLegacyMentorApplications({ apply: false });
     assert.equal(migDry.dryRun, true);
     assert.equal(migDry.created, 0);

@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import mongoose from "mongoose";
 import { Account, AuthAuditLog, canLogin } from "./models.js";
-import { hasRole, primaryRole, resolveAccountRoles, validateRolesArray } from "./roles.js";
+import { hasRole, isSupportedRole, primaryRole, resolveAccountRoles, validateRolesArray, type Role } from "./roles.js";
 
 export function purposeScopedDigest(purpose: "student-verify" | "password-reset", id: string, secretValue: string) {
   const secret = process.env.OTP_SECRET;
@@ -131,6 +131,14 @@ function serializeAdminLifecycle<T>(work: () => Promise<T>): Promise<T> {
   return run;
 }
 
+function roleVersionFilter(expectedRoleVersion?: number): Record<string, unknown> {
+  if (expectedRoleVersion === undefined) return {};
+  if (expectedRoleVersion === 0) {
+    return { $or: [{ roleVersion: 0 }, { roleVersion: { $exists: false } }] };
+  }
+  return { roleVersion: expectedRoleVersion };
+}
+
 // Internal lifecycle helpers preserved for Batch 1 role/suspension foundation;
 // HTTP exposure remains deferred until the team approves the admin policy.
 export function updateAccountRolesInternal(
@@ -138,11 +146,16 @@ export function updateAccountRolesInternal(
   targetId: string,
   rawRoles: unknown,
   revokeSessions: (accountId: mongoose.Types.ObjectId) => Promise<void>,
+  expectedRoleVersion?: number,
 ) {
   return serializeAdminLifecycle(async () => {
     const nextRoles = validateRolesArray(rawRoles);
     const target = await Account.findById(targetId);
     if (!target) return { status: 404 as const };
+    const currentVersion = target.roleVersion ?? 0;
+    if (expectedRoleVersion !== undefined && currentVersion !== expectedRoleVersion) {
+      return { status: 409 as const, error: "Account roles were updated by another operation. Refresh and try again." };
+    }
     const prevRoles = (() => {
       try {
         return resolveAccountRoles(target);
@@ -157,9 +170,13 @@ export function updateAccountRolesInternal(
       }
     }
     const updated = await Account.findOneAndUpdate(
-      { _id: target._id, ...(prevRoles.includes("admin") && !nextRoles.includes("admin") ? activeAdminFilter : {}) },
-      { $set: { roles: nextRoles }, $unset: { role: 1 } },
-      { new: true },
+      {
+        _id: target._id,
+        ...roleVersionFilter(currentVersion),
+        ...(prevRoles.includes("admin") && !nextRoles.includes("admin") ? activeAdminFilter : {}),
+      },
+      { $set: { roles: nextRoles }, $unset: { role: 1 }, $inc: { roleVersion: 1 } },
+      { returnDocument: "after" },
     );
     if (!updated) {
       return { status: 409 as const, error: "Concurrent administrator role conflict." };
@@ -167,7 +184,7 @@ export function updateAccountRolesInternal(
     if (prevRoles.includes("admin") && !nextRoles.includes("admin")) {
       const remainingAdmins = await Account.countDocuments(activeAdminFilter);
       if (remainingAdmins < 1) {
-        await Account.updateOne({ _id: target._id }, { $set: { roles: prevRoles } });
+        await Account.updateOne({ _id: target._id }, { $set: { roles: prevRoles }, $inc: { roleVersion: 1 } });
         return { status: 409 as const, error: "Cannot remove the last active administrator." };
       }
     }
@@ -182,7 +199,99 @@ export function updateAccountRolesInternal(
       previousRoles: prevRoles,
       newRoles: nextRoles,
     });
-    return { status: 200 as const, subject: target.id, roles: nextRoles, role: primaryRole(nextRoles) };
+    return {
+      status: 200 as const,
+      subject: target.id,
+      roles: nextRoles,
+      role: primaryRole(nextRoles),
+      roleVersion: updated.roleVersion ?? currentVersion + 1,
+    };
+  });
+}
+
+export function mutateAccountRoleInternal(
+  actorId: mongoose.Types.ObjectId,
+  targetId: string,
+  rawRole: unknown,
+  action: "grant" | "revoke",
+  revokeSessions: (accountId: mongoose.Types.ObjectId) => Promise<void>,
+  expectedRoleVersion?: number,
+) {
+  return serializeAdminLifecycle(async () => {
+    if (!isSupportedRole(rawRole)) {
+      throw new Error("Unsupported role value.");
+    }
+    const role: Role = rawRole;
+    const target = await Account.findById(targetId);
+    if (!target) return { status: 404 as const };
+    const currentVersion = target.roleVersion ?? 0;
+    if (expectedRoleVersion !== undefined && currentVersion !== expectedRoleVersion) {
+      return { status: 409 as const, error: "Account roles were updated by another operation. Refresh and try again." };
+    }
+    const prevRoles = (() => {
+      try {
+        return resolveAccountRoles(target);
+      } catch {
+        return [];
+      }
+    })();
+    if (action === "grant" && role === "mentor" && !prevRoles.includes("mentor")) {
+      return {
+        status: 409 as const,
+        error: "Mentor role can only be granted through an approved Mentor application and invitation.",
+      };
+    }
+    const nextRoles: Role[] =
+      action === "grant"
+        ? prevRoles.includes(role)
+          ? prevRoles
+          : [...prevRoles, role]
+        : prevRoles.filter((r) => r !== role);
+
+    if (prevRoles.includes("admin") && !nextRoles.includes("admin")) {
+      const activeAdmins = await Account.countDocuments(activeAdminFilter);
+      if (activeAdmins <= 1) {
+        return { status: 409 as const, error: "Cannot remove the last active administrator." };
+      }
+    }
+
+    const updated = await Account.findOneAndUpdate(
+      {
+        _id: target._id,
+        ...roleVersionFilter(currentVersion),
+        ...(prevRoles.includes("admin") && !nextRoles.includes("admin") ? activeAdminFilter : {}),
+      },
+      { $set: { roles: nextRoles }, $unset: { role: 1 }, $inc: { roleVersion: 1 } },
+      { returnDocument: "after" },
+    );
+    if (!updated) {
+      return { status: 409 as const, error: "Concurrent administrator role conflict." };
+    }
+    if (prevRoles.includes("admin") && !nextRoles.includes("admin")) {
+      const remainingAdmins = await Account.countDocuments(activeAdminFilter);
+      if (remainingAdmins < 1) {
+        await Account.updateOne({ _id: target._id }, { $set: { roles: prevRoles }, $inc: { roleVersion: 1 } });
+        return { status: 409 as const, error: "Cannot remove the last active administrator." };
+      }
+    }
+    const removed = prevRoles.some((r) => !nextRoles.includes(r));
+    if (removed || !nextRoles.length) {
+      await revokeSessions(target._id);
+    }
+    await AuthAuditLog.create({
+      action: "role_update",
+      actor: actorId,
+      target: target._id,
+      previousRoles: prevRoles,
+      newRoles: nextRoles,
+    });
+    return {
+      status: 200 as const,
+      subject: target.id,
+      roles: nextRoles,
+      role: primaryRole(nextRoles),
+      roleVersion: updated.roleVersion ?? currentVersion + 1,
+    };
   });
 }
 

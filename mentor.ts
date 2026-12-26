@@ -364,7 +364,11 @@ export function mentorRoutes(
   });
 
   const handleValidateInvitation: express.RequestHandler = async (req, res) => {
-    const token = typeof req.query.token === "string" ? req.query.token.trim() : "";
+    const rawToken =
+      req.method === "POST"
+        ? (req.body as { token?: unknown } | undefined)?.token
+        : req.query.token;
+    const token = typeof rawToken === "string" ? rawToken.trim() : "";
     if (!/^[0-9a-f]{64}$/i.test(token)) {
       fail(res, 400, "This mentor invitation link is invalid, expired, or has already been used.");
       return;
@@ -393,6 +397,8 @@ export function mentorRoutes(
     });
   };
 
+  app.post("/api/auth/mentor/invitations/validate", invitationLimiter, handleValidateInvitation);
+  app.post("/api/auth/mentor-invitations/validate", invitationLimiter, handleValidateInvitation);
   app.get("/api/auth/mentor/invitations/validate", invitationLimiter, handleValidateInvitation);
   app.get("/api/auth/mentor-invitations/validate", invitationLimiter, handleValidateInvitation);
 
@@ -463,6 +469,7 @@ export function mentorRoutes(
         {
           $set: { roles: nextRoles },
           $unset: { role: 1 },
+          $inc: { roleVersion: 1 },
         },
       );
 

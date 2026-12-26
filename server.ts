@@ -16,6 +16,7 @@ import { sendPasswordReset, sendStudentVerification } from "./mail.js";
 import {
   issuePasswordResetToken,
   issueStudentVerificationCode,
+  mutateAccountRoleInternal,
   purposeScopedDigest,
   safeHexEqual,
   setAccountSuspensionInternal,
@@ -637,7 +638,7 @@ app.get("/api/auth/admin/accounts", async (req, res) => {
   const page = Math.max(0, Math.min(100000, Number(req.query.page) || 0));
   const [accounts, total] = await Promise.all([
     Account.find(filter)
-      .select({ email: 1, fullName: 1, username: 1, role: 1, roles: 1, suspended: 1, suspendedAt: 1, suspendedReason: 1, emailVerified: 1 })
+      .select({ email: 1, fullName: 1, username: 1, role: 1, roles: 1, roleVersion: 1, suspended: 1, suspendedAt: 1, suspendedReason: 1, emailVerified: 1 })
       .sort({ _id: -1 })
       .skip(Math.floor(page) * 25)
       .limit(25)
@@ -654,6 +655,7 @@ app.get("/api/auth/admin/accounts", async (req, res) => {
         fullName: a.fullName,
         username: a.username ?? null,
         roles,
+        roleVersion: a.roleVersion ?? 0,
         suspended: Boolean(a.suspended),
         suspendedAt: a.suspendedAt ?? null,
         suspendedReason: a.suspendedReason ?? null,
@@ -687,9 +689,39 @@ app.post("/api/auth/admin/accounts/:id/roles", async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) { res.sendStatus(404); return; }
   const target = await Account.findById(req.params.id);
   if (!target) { res.sendStatus(404); return; }
-  const rawRoles = req.body?.roles;
+  const body = req.body ?? {};
+  const rawExpectedVersion = body.expectedRoleVersion;
+  let expectedRoleVersion: number | undefined;
+  if (rawExpectedVersion !== undefined) {
+    if (!Number.isSafeInteger(rawExpectedVersion) || rawExpectedVersion < 0) {
+      res.status(400).json({ error: "Invalid expectedRoleVersion." });
+      return;
+    }
+    expectedRoleVersion = rawExpectedVersion;
+  }
+
+  if (typeof body.role === "string" && (body.action === "grant" || body.action === "revoke")) {
+    try {
+      const result = await mutateAccountRoleInternal(
+        res.locals.adminId as mongoose.Types.ObjectId,
+        req.params.id,
+        body.role,
+        body.action,
+        revokeSessionsForAccount,
+        expectedRoleVersion,
+      );
+      if (result.status === 404) { res.sendStatus(404); return; }
+      if (result.status === 409) { res.status(409).json({ error: result.error }); return; }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Invalid role mutation." });
+    }
+    return;
+  }
+
+  const rawRoles = body.roles;
   if (!Array.isArray(rawRoles)) {
-    res.status(400).json({ error: "Provide a roles array." });
+    res.status(400).json({ error: "Provide a role mutation ({ role, action }) or roles array." });
     return;
   }
   // Prevent bypassing the Mentor approval and invitation workflow via Admin role-management.
@@ -706,6 +738,7 @@ app.post("/api/auth/admin/accounts/:id/roles", async (req, res) => {
       req.params.id,
       rawRoles,
       revokeSessionsForAccount,
+      expectedRoleVersion,
     );
     if (result.status === 404) { res.sendStatus(404); return; }
     if (result.status === 409) { res.status(409).json({ error: result.error }); return; }

@@ -156,7 +156,7 @@ export async function sendStudentVerification(email: string, code: string, origi
 
 export async function sendPasswordReset(email: string, token: string, origin: string) {
   const url = new URL("/reset-password", origin);
-  url.searchParams.set("token", token);
+  url.hash = "token=" + encodeURIComponent(token);
   const htmlUrl = escapeHtml(url.href);
   await deliverMail(
     email,
@@ -200,7 +200,7 @@ export async function sendMentorInvitation(
   ttlHours = 72,
 ) {
   const url = new URL("/mentor/register", origin);
-  url.searchParams.set("token", token);
+  url.hash = "token=" + encodeURIComponent(token);
   const htmlUrl = escapeHtml(url.href);
   await deliverMail(
     email,
