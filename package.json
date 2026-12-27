@@ -13,9 +13,11 @@
     "typecheck": "tsc --noEmit",
     "curator:token": "node --import tsx issue-curator-token.ts",
     "test": "node --import tsx --test tests.mjs",
-    "test:ci": "node --test --test-name-pattern=\"^(MongoDB validation accepts replica-set seed lists and SRV URIs|malformed credential-bearing MongoDB URIs produce a sanitized error|production rejects the file-based mail transport|automatic approval sends verification emails to multiple registered recipients without per-recipient config)$\" tests.mjs",
+    "test:ci": "node --test --test-name-pattern=\"^(MongoDB validation accepts replica-set seed lists and SRV URIs|malformed credential-bearing MongoDB URIs produce a sanitized error|production rejects the file-based mail transport|automatic approval sends verification emails to multiple registered recipients without per-recipient config|multi-role resolution, legacy compatibility, revocation, and suspension lifecycle|purpose-separated student verification and password reset lifecycles with concurrency and audit safeguards|mentor application enforces required fields while accepting omitted or empty optional fields|student verification email includes OTP and /verify-email link with prefilled email and no OTP in URL|student username validation, normalization, reserved rejection, and collision-safe auto-generation|invitation-based mentor onboarding, private CV storage, existing student linking, and legacy migration)$\" tests.mjs",
     "pretest": "npm run build",
-    "admin:create": "node --import tsx provision-admin.ts"
+    "admin:create": "node --import tsx provision-admin.ts",
+    "usernames:backfill": "node --import tsx backfill-usernames.ts",
+    "mentors:migrate": "node --import tsx migrate-legacy-mentors.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
