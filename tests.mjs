@@ -1311,10 +1311,57 @@ test('invitation-based mentor onboarding, private CV storage, existing student l
       await rm(mailDir, { recursive: true, force: true });
     }
 
-    // 6. Legacy migration dry-run & idempotent apply
+    // 6. Legacy migration dry-run, replacement invitation issuance, and idempotent apply
     const migDry = await migrateLegacyMentorApplications({ apply: false });
     assert.equal(migDry.dryRun, true);
     assert.equal(migDry.created, 0);
+
+    const legacy = await Account.create({
+      email: 'legacy.approved@example.test',
+      fullName: 'Legacy Approved Mentor',
+      hash: 'legacy-salt:' + '11'.repeat(64),
+      roles: ['mentor'],
+      emailVerified: true,
+      application: {
+        status: 'approved',
+        firstName: 'Legacy',
+        lastName: 'Approved Mentor',
+        professionalTitle: 'Legacy Mentor',
+        submittedAt: new Date(),
+        verifiedAt: new Date(),
+      },
+    });
+    const migrationMailDir = await mkdtemp(join(tmpdir(), 'devcraft-legacy-mail-'));
+    const previousMigrationMailDir = process.env.DEV_MAIL_DIR;
+    process.env.MAIL_TRANSPORT = 'file';
+    process.env.DEV_MAIL_DIR = migrationMailDir;
+    try {
+      const migApply = await migrateLegacyMentorApplications({ apply: true, origin: 'http://localhost:5173' });
+      assert.equal(migApply.created, 1);
+      assert.equal(migApply.invitationsCreated, 1);
+      assert.equal(migApply.invitationsSent, 1);
+      const migrated = await MentorApplication.findOne({ legacyAccountId: legacy._id });
+      assert.ok(migrated);
+      const replacement = await MentorInvitation.findOne({ applicationId: migrated._id });
+      assert.equal(replacement.status, 'sent');
+      const migrationFiles = await readdir(migrationMailDir);
+      assert.equal(migrationFiles.length, 1);
+      const migrationMail = (await readFile(join(migrationMailDir, migrationFiles[0]), 'utf8')).replace(/=\r?\n/g, '').replace(/=3D/g, '=');
+      const tokenMatch = migrationMail.match(/#token=([0-9a-f]{64})/i);
+      assert.ok(tokenMatch, 'migration email must contain a replacement invitation token');
+      const validationRes = await fetch(`${baseUrl}/api/auth/mentor/invitations/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: tokenMatch[1] }),
+      });
+      assert.equal(validationRes.status, 200);
+      const migAgain = await migrateLegacyMentorApplications({ apply: true, origin: 'http://localhost:5173' });
+      assert.equal(migAgain.created, 0);
+      assert.equal(migAgain.invitationsCreated, 0);
+    } finally {
+      process.env.DEV_MAIL_DIR = previousMigrationMailDir;
+      await rm(migrationMailDir, { recursive: true, force: true });
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await conn.disconnect();

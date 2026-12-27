@@ -3,7 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import mongoose from "mongoose";
 import { authDatabaseName } from "./auth-database.js";
-import { Account, MentorApplication } from "./models.js";
+import { sendMentorInvitation } from "./mail.js";
+import { Account, AuthAuditLog, MentorApplication, MentorInvitation } from "./models.js";
 
 export interface LegacyMentorMigrationSummary {
   dryRun: boolean;
@@ -11,6 +12,9 @@ export interface LegacyMentorMigrationSummary {
   created: number;
   skipped: number;
   ambiguousCount: number;
+  invitationsCreated: number;
+  invitationsSent: number;
+  invitationsFailed: number;
   statusBreakdown: {
     pending: number;
     approved: number;
@@ -19,9 +23,10 @@ export interface LegacyMentorMigrationSummary {
 }
 
 export async function migrateLegacyMentorApplications(
-  options: { apply?: boolean } = {},
+  options: { apply?: boolean; origin?: string } = {},
 ): Promise<LegacyMentorMigrationSummary> {
   const apply = options.apply === true;
+  const origin = options.origin ?? process.env.FRONTEND_ORIGIN ?? "http://localhost:5173";
   const legacyAccounts = await Account.find({
     "application.status": { $exists: true },
   })
@@ -31,6 +36,9 @@ export async function migrateLegacyMentorApplications(
   let created = 0;
   let skipped = 0;
   let ambiguousCount = 0;
+  let invitationsCreated = 0;
+  let invitationsSent = 0;
+  let invitationsFailed = 0;
   const statusBreakdown = { pending: 0, approved: 0, rejected: 0 };
 
   for (const acc of legacyAccounts) {
@@ -40,8 +48,46 @@ export async function migrateLegacyMentorApplications(
       continue;
     }
 
-    const alreadyMigrated = await MentorApplication.exists({ legacyAccountId: acc._id });
-    if (alreadyMigrated) {
+    const migratedApplication = await MentorApplication.findOne({ legacyAccountId: acc._id });
+    if (migratedApplication) {
+      if (apply && migratedApplication.status === "approved") {
+        const activeInvitation = await MentorInvitation.findOne({
+          applicationId: migratedApplication._id,
+          status: { $in: ["pending_delivery", "sent", "delivery_failed"] },
+        });
+        if (!activeInvitation) {
+          const rawToken = randomBytes(32).toString("hex");
+          const now = new Date();
+          const invitation = await MentorInvitation.create({
+            applicationId: migratedApplication._id,
+            applicationRef: migratedApplication.applicationRef,
+            emailNormalized: migratedApplication.emailNormalized,
+            tokenHash: createHash("sha256").update(rawToken).digest("hex"),
+            status: "pending_delivery",
+            expiresAt: new Date(now.getTime() + 72 * 3600_000),
+            deliveryAttempts: 1,
+            createdBy: acc._id,
+          });
+          invitationsCreated += 1;
+          await AuthAuditLog.create({
+            action: "mentor_invitation_created",
+            actor: acc._id,
+            target: invitation._id,
+            targetType: "mentor_invitation",
+            outcome: "success",
+            metadata: { applicationRef: migratedApplication.applicationRef, source: "legacy-migration" },
+          });
+          try {
+            await sendMentorInvitation(migratedApplication.emailNormalized, rawToken, origin, 72);
+            await MentorInvitation.updateOne({ _id: invitation._id }, { $set: { status: "sent", sentAt: new Date() } });
+            invitationsSent += 1;
+          } catch (err) {
+            const safeError = err instanceof Error ? err.message.slice(0, 280) : "Email delivery failed.";
+            await MentorInvitation.updateOne({ _id: invitation._id }, { $set: { status: "delivery_failed", lastDeliveryError: safeError } });
+            invitationsFailed += 1;
+          }
+        }
+      }
       skipped += 1;
       continue;
     }
@@ -71,7 +117,7 @@ export async function migrateLegacyMentorApplications(
       const firstName = (app.firstName || acc.fullName?.split(/\s+/)[0] || "Legacy").slice(0, 60);
       const lastName = (app.lastName || acc.fullName?.split(/\s+/).slice(1).join(" ") || "Mentor").slice(0, 60);
 
-      await MentorApplication.create({
+      const migratedApplication = await MentorApplication.create({
         applicationRef: `MNT-LEG-${randomBytes(3).toString("hex").toUpperCase()}`,
         firstName,
         lastName,
@@ -101,6 +147,39 @@ export async function migrateLegacyMentorApplications(
         legacyAccountId: acc._id,
       });
       created += 1;
+
+      if (targetStatus === "approved") {
+        const rawToken = randomBytes(32).toString("hex");
+        const now = new Date();
+        const invitation = await MentorInvitation.create({
+          applicationId: migratedApplication._id,
+          applicationRef: migratedApplication.applicationRef,
+          emailNormalized: migratedApplication.emailNormalized,
+          tokenHash: createHash("sha256").update(rawToken).digest("hex"),
+          status: "pending_delivery",
+          expiresAt: new Date(now.getTime() + 72 * 3600_000),
+          deliveryAttempts: 1,
+          createdBy: acc._id,
+        });
+        invitationsCreated += 1;
+        await AuthAuditLog.create({
+          action: "mentor_invitation_created",
+          actor: acc._id,
+          target: invitation._id,
+          targetType: "mentor_invitation",
+          outcome: "success",
+          metadata: { applicationRef: migratedApplication.applicationRef, source: "legacy-migration" },
+        });
+        try {
+          await sendMentorInvitation(migratedApplication.emailNormalized, rawToken, origin, 72);
+          await MentorInvitation.updateOne({ _id: invitation._id }, { $set: { status: "sent", sentAt: new Date() } });
+          invitationsSent += 1;
+        } catch (err) {
+          const safeError = err instanceof Error ? err.message.slice(0, 280) : "Email delivery failed.";
+          await MentorInvitation.updateOne({ _id: invitation._id }, { $set: { status: "delivery_failed", lastDeliveryError: safeError } });
+          invitationsFailed += 1;
+        }
+      }
     }
   }
 
@@ -110,6 +189,9 @@ export async function migrateLegacyMentorApplications(
     created,
     skipped,
     ambiguousCount,
+    invitationsCreated,
+    invitationsSent,
+    invitationsFailed,
     statusBreakdown,
   };
 }
