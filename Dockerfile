@@ -13,11 +13,13 @@ ENV NODE_ENV=production
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force \
     && mkdir -p /var/lib/devcraft-auth/mentor-cvs \
+    && chmod 0700 /var/lib/devcraft-auth/mentor-cvs \
     && chown -R node:node /app /var/lib/devcraft-auth
 COPY --from=build /app/dist ./dist
+COPY healthcheck.mjs ./healthcheck.mjs
 
 USER node
 EXPOSE 5006
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD node -e "fetch('https://127.0.0.1:' + (process.env.PORT || 5006) + '/api/auth/ready', { rejectUnauthorized: false }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=5 \
+  CMD ["node", "healthcheck.mjs"]
 CMD ["node", "dist/server.js"]
